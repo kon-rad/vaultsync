@@ -1,0 +1,12 @@
+.env
+.env.*
+.DS_Store
+*.mobileprovision
+*.p12
+rclone.conf
+credentials.json
+token.json
+/bin/
+/DerivedData/
+xcuserdata/
+*.xcuserstate

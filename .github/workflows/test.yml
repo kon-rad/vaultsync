@@ -1,0 +1,30 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y rclone
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
+  finder:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: brew list rclone >/dev/null 2>&1 || brew install rclone
+      - run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - run: xcodegen generate --spec macos/project.yml
+      - run: bash macos/Tests/smoke.sh
+      - run: xcodebuild -project macos/VaultSyncFinder.xcodeproj -scheme VaultSyncFinder -configuration Debug CODE_SIGNING_ALLOWED=NO build
