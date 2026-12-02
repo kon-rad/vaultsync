@@ -1,5 +1,4 @@
 import CryptoKit
-import Darwin
 import Foundation
 
 struct BridgeFailure: LocalizedError {
@@ -53,66 +52,46 @@ final class Bridge {
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id)
     }
 
-    private let socketURL: URL?
+    static var savedPair: URL? { group?.appendingPathComponent("FinderPairing.json") }
+    private let pairingURL: URL?
+    private let pairing: Pairing?
     private let expectedCollection: String?
-    init(socketURL: URL? = Bridge.group?.appendingPathComponent("Bridge/vault.sock"), expectedCollection: String? = nil) {
+    init(pairingURL: URL? = Bridge.savedPair, pairing: Pairing? = nil, expectedCollection: String? = nil) {
+        self.pairing = pairing
         self.expectedCollection = expectedCollection
-        self.socketURL = socketURL
+        self.pairingURL = pairingURL
     }
 
     private let lock = NSLock()
-    private var active: FileHandle?
+    private var active: Channel?
     private var cancelled = false
 
     func cancel() {
         lock.lock()
         defer { lock.unlock() }
         cancelled = true
-        if let active { Darwin.shutdown(active.fileDescriptor, SHUT_RDWR) }
+        active?.close()
     }
 
-    private func connect() throws -> FileHandle {
-        guard let url = socketURL else {
-            throw BridgeFailure("Check your App Group and signing settings.")
-        }
-        let path = Array(url.path.utf8CString)
-        var address = sockaddr_un()
-        let capacity = MemoryLayout.size(ofValue: address.sun_path)
-        guard path.count <= capacity else { throw BridgeFailure("The App Group socket path exceeds the macOS Unix socket limit.") }
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            raw.copyBytes(from: path.map { UInt8(bitPattern: $0) })
-        }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var enabled: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled)))
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard result == 0 else { throw BridgeFailure("Finder bridge unavailable. Start vaultsync-finder-bridge for this collection.") }
-        return handle
-    }
-
-    private func request<T>(_ op: String, path: String = "", read: (FileHandle, String) throws -> T) throws -> T {
-        let socket = try connect()
+    private func request<T>(_ op: String, path: String = "", read: (Channel, String) throws -> T) throws -> T {
+        let selected: Pairing
+        if let pairing { selected = pairing }
+        else if let url = pairingURL, let data = try? Data(contentsOf: url) { selected = try Pairing.decode(data) }
+        else { throw BridgeFailure("Pair the signed VaultSync app with a running Finder bridge.") }
+        let socket = Channel(pair: selected)
         lock.lock()
-        if cancelled { lock.unlock(); throw CancellationError() }
+        if cancelled { lock.unlock(); socket.close(); throw CancellationError() }
         active = socket
         lock.unlock()
         defer {
             lock.lock()
             active = nil
             lock.unlock()
-            try? socket.close()
+            socket.close()
         }
-        var data = try JSONEncoder().encode(["op": op, "path": path])
-        data.append(10)
-        try socket.write(contentsOf: data)
+        var request = try JSONEncoder().encode(["op": op, "path": path, "token": socket.token])
+        request.append(10)
+        try socket.write(contentsOf: request)
         guard let collection = try readHeader(socket).collection, !collection.isEmpty,
               expectedCollection == nil || collection == expectedCollection else {
             throw BridgeFailure("This bridge belongs to a different collection. Connect using the matching remote.")
@@ -120,7 +99,7 @@ final class Bridge {
         return try read(socket, collection)
     }
 
-    private func readHeader(_ socket: FileHandle) throws -> Reply {
+    private func readHeader(_ socket: Channel) throws -> Reply {
         var line = Data()
         while line.count < 65536 {
             guard let byte = try socket.read(upToCount: 1), !byte.isEmpty else { throw BridgeFailure("The bridge closed unexpectedly.") }
@@ -132,7 +111,7 @@ final class Bridge {
         return response
     }
 
-    private func readExactly(_ count: Int, from socket: FileHandle) throws -> Data {
+    private func readExactly(_ count: Int, from socket: Channel) throws -> Data {
         var data = Data()
         while data.count < count {
             guard let part = try socket.read(upToCount: count - data.count), !part.isEmpty else {
@@ -146,7 +125,7 @@ final class Bridge {
     private struct Reply: Decodable { let ok: Bool; let error: String?; let collection: String? }
 
     func catalog() throws -> Catalog {
-        try request("list") { try Catalog(data: $0.readToEnd() ?? Data(), collection: $1) }
+        try request("list") { try Catalog(data: $0.readToEnd(), collection: $1) }
     }
 
     func fetch(_ entry: Entry, to output: URL, progress: Progress) throws {

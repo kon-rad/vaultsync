@@ -1,10 +1,10 @@
 # VaultSync in Finder
 
-The macOS companion displays one VaultSync collection as a read-only location in Finder. Browse names and sizes, double-click a file to download and open it, or use normal terminal commands inside the location. To upload, use the Go CLI on an ordinary folder or SD card. Finder edits, renames and deletes are disabled in this version.
+The macOS companion displays one VaultSync archive as a read-only location in Finder. Browse names and sizes, double-click a file to download and open it, or use normal terminal commands inside the location. Upload through the Go CLI from an ordinary folder or SD card. Finder edits, renames and deletes are disabled in this version.
 
-## Build and connect
+## Build
 
-You need macOS 14 or later, Xcode, XcodeGen, Go, and rclone. Configure your collection and verify that `vaultsync ls` succeeds using the [CLI setup](../README.md). A normal Google Drive file supplies the MD5 digest required for verified Finder downloads. This version handles ordinary binary files. Export Google-native documents through Drive before archiving them.
+Use macOS 14 or later, Xcode, XcodeGen, Go, and rclone. Configure your collection and verify `vaultsync ls` using the [CLI setup](../README.md). Finder retrieves ordinary files with a remote MD5 checksum. Export Google-native documents before archiving them.
 
 1. From the repository root, build the bridge and generate the Xcode project.
 
@@ -15,34 +15,56 @@ You need macOS 14 or later, Xcode, XcodeGen, Go, and rclone. Configure your coll
    open VaultSyncFinder.xcodeproj
    ```
 
-2. In Xcode, choose the same signing team for **VaultSyncFinder** and **VaultSyncProvider**. Set the project-level `VAULTSYNC_ID` to a bundle identifier owned by your team. In Signing & Capabilities, ensure that the app and extension share the same authorized App Group. Set `VAULTSYNC_GROUP` in both targets to that exact identifier if your group differs from the default. Build and run the **VaultSyncFinder** scheme. An unsigned build is sufficient for compilation checks. A provisioned app and extension are required for Finder use.
+2. Select the same signing team for **VaultSyncFinder** and **VaultSyncProvider**. Set the project-level `VAULTSYNC_ID` to a bundle identifier owned by your team. In Signing & Capabilities, ensure that the app and extension share the same authorized App Group. Set `VAULTSYNC_GROUP` to that identifier if your group differs from the default.
+3. Build and run the **VaultSyncFinder** scheme. Use a signed host and extension for Finder.
 
-3. The app displays the full App Group directory. Run the following in Terminal, substituting your remote and the displayed path. Use this same remote whenever starting the bridge for this Finder location. Keep the process running while using Finder. If macOS asks for permission to access the group container, grant it to the process you launched.
+## Pair and enable
 
-   ```sh
-   export VAULTSYNC_REMOTE='drive:VaultSync'
-   /tmp/vaultsync-finder-bridge --group-container '/path/shown/in/the/app'
-   ```
+The bridge accesses Drive with your existing rclone account. It listens exclusively on loopback, chooses a new port and TLS certificate per launch, and creates a private pairing file for the companion. Keep the bridge running while accessing cloud files in Finder. The pairing file is a credential and should stay off synced folders and out of logs.
 
-4. Click **Connect or refresh**. Enable the VaultSync File Provider in System Settings if prompted. Open **VaultSync** in Finder’s sidebar. Once connected you may close the app window. Select **Connect or refresh** after external uploads to request fresh folder and working-set listings.
+In Terminal, choose an unused pairing file. Use the same path when selecting the file in the app.
+
+```sh
+export VAULTSYNC_REMOTE='drive:VaultSync'
+/tmp/vaultsync-finder-bridge --pair-file "$HOME/.vaultsync-finder-pair.json"
+```
+
+Click **Choose pairing file** and select the generated file. Use Command-Shift-G in the picker to enter the path. Click **Connect or refresh**. Enable VaultSync in macOS System Settings under **General → Login Items & Extensions → File Providers** if required. Once connected, you may close the app window.
+
+Alternatively, set up a signed build entirely from Terminal up to the macOS approval step:
+
+```sh
+app='/path/to/VaultSyncFinder.app/Contents/MacOS/VaultSyncFinder'
+"$app" --pair < "$HOME/.vaultsync-finder-pair.json"
+"$app" --connect
+"$app" --location
+```
+
+After a bridge restart, pair the new file and connect again. A clean shutdown removes the bridge’s pairing file. After a crash, choose a fresh file path or remove the old file once you establish its bridge has stopped.
 
 ## Use the location
 
-Locate a folder in Finder, open Terminal there, and run `ls -lh` to list metadata. Double-clicking a file, reading it with `cat`, or copying it with `cp` requests the bytes. Use Finder’s **Remove Download** when available to evict a hydrated copy. An independent copy already made to Downloads stays in Downloads.
+`--location` prints the actual path managed by File Provider. After enabling the extension, list files there with `ls -lh`. Opening a file, reading it with `cat`, or copying it with `cp` requests the bytes. To release the cached content, use **Remove Download** in Finder or the host’s eviction command:
 
-Cloud-only reads require a running bridge and access to the configured remote. Finder manages cached files and may initiate reads for previews. The CLI works independently of the File Provider. Use the CLI’s `get` when you want an explicit verified download.
+```sh
+"$app" --evict 'clips/flight.mov'
+```
 
-## How it works
+An independent copy already made to Downloads stays in Downloads. The CLI’s `vaultsync get` works independently of Finder. Cloud-only reads require the bridge and network access to the remote. Finder may read bytes for previews.
 
-The Swift extension implements `NSFileProviderReplicatedExtension`. It requests a recursive catalog from a Go bridge over a Unix socket inside a mode-0700 directory in the shared App Group. The bridge imports the same Go library as the CLI and uses the rclone credentials of the user who launches it. Every location is bound to a digest of the configured remote name and collection path. Keep the account bound to that rclone remote consistent.
+Select **Connect or refresh** after external uploads to request fresh listings. To remove the local domain and pairing, run `"$app" --disconnect` while its bridge is running. The archive remains available on the remote.
 
-Opening a file streams bytes into File Provider’s temporary directory. The extension checks the requested content version, byte count, remote MD5 and successful stream completion before returning a file to macOS. Cancellation closes the socket and cancels the backend operation. Removing a local download uses Apple’s eviction mechanism. The bridge advertises archive entries without retaining an extra archive mirror.
+## Architecture
 
-Enumeration in this version reads the full catalog. Very large collections and high-latency remotes may take time to browse. There is no background push notification from Drive. Use the companion’s refresh button to signal remote changes. Production signing, notarized installer distribution and writable Finder documents are follow-up work.
+The Swift extension implements `NSFileProviderReplicatedExtension`. Its requests reach the Go library through a TLS 1.3 bridge bound to 127.0.0.1. The signed app validates the supplied pairing against the running bridge before saving it in the shared App Group. The extension verifies the server certificate fingerprint before sending its per-run bearer credential. The bridge itself needs no App Group access. Each domain is bound to the configured remote name and collection path. Keep the account behind that remote consistent.
+
+Opening a file streams it into File Provider’s temporary directory. The extension checks the requested version, byte count, MD5 and successful transfer completion before returning it to macOS. Cancelling closes the channel and cancels the backend operation. Removing a local download uses Apple’s eviction mechanism.
+
+Enumeration reads the full catalog on request. Large collections may take time to browse. The bridge currently supports one collection per pairing and the app exposes one paired bridge at a time. Push notifications, writable Finder documents and a notarized installer remain follow-up work.
 
 ## Verification
 
-From the project root, run the protocol smoke test. It creates a temporary local rclone collection, builds the real Swift client and Go bridge, checks a multi-frame transfer and an empty file, and verifies that stale or deleted data fails hydration.
+From the project root:
 
 ```sh
 sh macos/Tests/smoke.sh
@@ -52,11 +74,13 @@ xcodebuild -project VaultSyncFinder.xcodeproj -scheme VaultSyncFinder \
   -derivedDataPath /tmp/vaultsync-xcode CODE_SIGNING_ALLOWED=NO build
 ```
 
-To verify system integration on a signed installation, upload a disposable clip through the CLI. Refresh Finder, list the file before opening it, open and play it, remove the download, then open it again. Test with the bridge stopped to confirm an unavailable cloud file reports a retrieval failure. These manual checks exercise macOS domain registration and hydration outside the protocol test.
+The protocol test launches a real Go bridge against a disposable local rclone collection. It checks certificate and token rejection, lists metadata through Swift, fetches a multi-frame file and an empty file, and rejects changed bytes and a deleted empty file.
+
+For a system test, pair the signed app with a disposable collection, connect, enable the File Provider, and run `ls -lO` on a cloud-only file. Read it, evict it, confirm the `dataless` flag returns, and read it again. Signed pairing, registration, location resolution and disconnection were exercised on the development Mac. System hydration there requires enabling the provider; macOS reported File Provider error -2011 while it was disabled.
 
 ## Troubleshooting
 
-- **App Group unavailable** means the signed app’s entitlements, group identifier, or provisioning profile needs attention. Both targets must reference the same group.
-- **Bridge unavailable** means the bridge is stopped, another user launched it, or its group path differs from the app’s. A crash may leave the socket file behind. With the old bridge stopped, remove only its leftover `Bridge/vault.sock` and restart.
-- **Unix socket path too long** means the absolute socket path exceeds macOS’s Unix socket limit. Select a shorter authorized App Group identifier for both targets and regenerate the project.
-- **Remote file changed** means the downloaded stream did not match the metadata macOS requested. Refresh the collection and retry.
+- **Pairing failed** means the bridge stopped, the pairing is stale, the certificate pin differs, or the remote listing failed. Use the current pairing file and run `vaultsync ls` against the same remote.
+- **App Group unavailable** means the signed host’s group identifier, entitlements or provisioning needs attention. Both targets must use the same group.
+- **Sync is not enabled** or a new mount that times out during listing means macOS may still require the File Provider switch. Enable VaultSync and refresh.
+- **Remote file changed** means the bytes did not match the requested version. Refresh and retry.

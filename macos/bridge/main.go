@@ -1,10 +1,11 @@
-// The Finder bridge serves one VaultSync collection over a user-private Unix socket.
+// The Finder bridge serves one VaultSync collection over authenticated loopback TLS.
 package main
 
 import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -23,8 +23,9 @@ import (
 )
 
 type request struct {
-	Op   string `json:"op"`
-	Path string `json:"path"`
+	Op    string `json:"op"`
+	Token string `json:"token"`
+	Path  string `json:"path"`
 }
 
 type reply struct {
@@ -64,13 +65,17 @@ func (w framedWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func serve(ctx context.Context, c net.Conn, store *vaultsync.Store, collection string) {
+func serve(ctx context.Context, c net.Conn, store *vaultsync.Store, collection, token string) {
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var req request
 	line, err := bufio.NewReaderSize(c, 8192).ReadSlice('\n')
 	if err != nil || json.Unmarshal(line, &req) != nil {
 		_ = header(c, errors.New("invalid request"))
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
+		_ = header(c, errors.New("invalid pairing"))
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
@@ -101,14 +106,10 @@ func serve(ctx context.Context, c net.Conn, store *vaultsync.Store, collection s
 }
 
 func run() error {
-	group := flag.String("group-container", "", "absolute app group container path shown by VaultSync Finder")
+	path := flag.String("pair-file", "", "new private pairing file for the signed Finder host")
 	flag.Parse()
-	if !filepath.IsAbs(*group) {
-		return errors.New("--group-container requires the path shown in the app")
-	}
-	info, err := os.Stat(*group)
-	if err != nil || !info.IsDir() {
-		return errors.New("app group container does not exist")
+	if *path == "" {
+		return errors.New("--pair-file must name a new file")
 	}
 	remote := os.Getenv("VAULTSYNC_REMOTE")
 	collection := fmt.Sprintf("%x", sha256.Sum256([]byte(remote)))
@@ -116,23 +117,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open VAULTSYNC_REMOTE: %w", err)
 	}
-	dir := filepath.Join(*group, "Bridge")
-	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
-		return err
-	}
-	info, err = os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("%s must be a private directory (0700)", dir)
-	}
-	socket := filepath.Join(dir, "vault.sock")
-	l, err := net.Listen("unix", socket)
+	l, pair, err := newListener()
 	if err != nil {
-		return fmt.Errorf("listen at %q: %w", socket, err)
+		return err
 	}
 	defer l.Close()
-	if err := os.Chmod(socket, 0600); err != nil {
+	cleanup, err := writePairFile(*path, pair)
+	if err != nil {
 		return err
 	}
+	defer cleanup()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go func() { <-ctx.Done(); _ = l.Close() }()
@@ -148,9 +142,8 @@ func run() error {
 		}
 		select {
 		case slots <- struct{}{}:
-			go func() { defer func() { <-slots }(); serve(ctx, c, store, collection) }()
+			go func() { defer func() { <-slots }(); serve(ctx, c, store, collection, pair.Token) }()
 		default:
-			_ = header(c, errors.New("bridge busy; retry"))
 			_ = c.Close()
 		}
 	}
