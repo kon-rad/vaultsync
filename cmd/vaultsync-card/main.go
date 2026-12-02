@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kon-rad/vaultsync"
 )
 
 const label = "org.vaultsync.card"
@@ -88,6 +90,9 @@ func install(mount, subdir, collection, file, home, domain string) error {
 	if remote == "" {
 		return errors.New("set VAULTSYNC_REMOTE before enrollment")
 	}
+	if _, err := vaultsync.Open(remote); err != nil {
+		return err
+	}
 	cli, err := exec.LookPath("vaultsync")
 	if err != nil {
 		return err
@@ -142,8 +147,14 @@ func monitor(mount, id, subdir, collection, cli string) {
 				cmd := exec.Command(cli, "import", source, collection)
 				cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 				if err := cmd.Run(); err == nil {
-					log.Print("import verified; safe to eject")
-					completed = info
+					after, checkErr := os.Stat(mount)
+					mountedUUID, uuidErr := volumeUUID(mount)
+					if checkErr == nil && uuidErr == nil && mountedUUID == id && os.SameFile(info, after) {
+						log.Print("import verified; safe to eject")
+						completed = info
+					} else {
+						log.Print("volume changed during import; reinsert the enrolled card to verify")
+					}
 				} else {
 					log.Printf("import incomplete, retrying: %v", err)
 					time.Sleep(time.Minute)
